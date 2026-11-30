@@ -677,19 +677,17 @@ function renderAdvanced(snap: FullSnapshot, s: ControlPanelSettings): string {
       <section class="card">
         <div class="card-head">
           <span class="card-title">代理</span>
-          <span class="chip ${snap.proxy_url ? "" : "dim"}">${snap.proxy_url ? "已启用" : "直连"}</span>
+          <span class="chip ${snap.proxy_url ? "" : "dim"}" title="用于更新检查/下载、公网检测及注入 cftunnel/agentdock 环境变量">${snap.proxy_url ? "已启用" : "直连"}</span>
         </div>
-        <div class="field-group">
-          <label class="field-label">本地代理地址</label>
-          <input class="text-input" id="inp-proxy-url" value="${esc(ui.draftProxyUrl)}" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7890" />
-          <small class="field-hint">用于检查/下载更新、公网检测，并向 cftunnel / agentdock 子进程注入代理（自动排除本机地址）。留空则直连。</small>
+        <div class="kv-row">
+          <input class="mono-input" id="inp-proxy-url" value="${esc(ui.draftProxyUrl)}" placeholder="http://127.0.0.1:7890（留空直连）" />
+          ${
+            snap.proxy_url
+              ? `<button class="small-btn ghost" id="btn-clear-proxy" ${ui.loading ? "disabled" : ""}>清除</button>`
+              : ""
+          }
+          <button class="small-btn primary-sm" id="btn-save-proxy" ${ui.loading ? "disabled" : ""}>保存</button>
         </div>
-        <button class="save-btn" id="btn-save-proxy" ${ui.loading ? "disabled" : ""}>保存代理设置</button>
-        ${
-          snap.proxy_url
-            ? `<div class="btn-row"><button class="small-btn ghost" id="btn-clear-proxy" ${ui.loading ? "disabled" : ""}>清除代理（恢复直连）</button></div>`
-            : ""
-        }
       </section>
 
       <section class="card">
@@ -913,62 +911,54 @@ function renderAdvanced(snap: FullSnapshot, s: ControlPanelSettings): string {
 
       <section class="card">
         <div class="card-head">
-          <span class="card-title">AgentDock 核心更新</span>
-          <span class="chip">agentdock:v${esc(snap.version)}</span>
+          <span class="card-title">版本与更新</span>
         </div>
-        <div class="update-box">
-          <span class="update-msg ${coreUpd ? (coreUpd.update_available ? "accent" : "") : "dim"}">
+        <div class="upd-row">
+          <div class="upd-info">
+            <div class="upd-top">
+              <b>AgentDock</b>
+              <span class="chip">v${esc(snap.version)}</span>
+            </div>
             ${
-              ui.checkingCoreUpdate
-                ? "正在检查 AgentDock 核心最新版本..."
-                : coreUpd
-                ? esc(coreUpd.message)
-                : "点击检查 AgentDock 核心版本更新"
-            }
-          </span>
-          <div class="btn-row" style="margin-top:8px;">
-            <button class="small-btn" id="btn-check-core-update" ${ui.checkingCoreUpdate || ui.loading ? "disabled" : ""}>${ui.checkingCoreUpdate ? "检查中..." : "检查核心更新"}</button>
-            ${
-              coreUpd && coreUpd.update_available
-                ? coreUpd.can_auto_update
-                  ? `<button class="small-btn" id="btn-run-update" ${ui.loading ? "disabled" : ""}>立即更新</button>`
-                  : `<button class="small-btn ghost" id="btn-open-core-release">打开下载页</button>`
+              ui.checkingCoreUpdate || coreUpd
+                ? `<small class="upd-status ${coreUpd?.update_available ? "accent" : ""}">${esc(ui.checkingCoreUpdate ? "正在检查..." : coreUpd!.message)}</small>`
                 : ""
             }
           </div>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <span class="card-title">AgentDock Bridge 更新</span>
-          <span class="chip">bridge:v${esc(snap.bridge_version)}</span>
-        </div>
-        <div class="update-box">
-          <span class="update-msg ${bridgeUpd ? (bridgeUpd.update_available ? "accent" : "") : "dim"}">
+          <div class="upd-acts">
             ${
-              ui.checkingBridgeUpdate
-                ? "正在检查 AgentDock Bridge 最新版本..."
-                : bridgeUpd
-                ? esc(bridgeUpd.message)
-                : "点击检查 AgentDock Bridge 客户端更新"
-            }
-          </span>
-          <div class="btn-row" style="margin-top:8px;">
-            <button class="small-btn" id="btn-check-bridge-update" ${ui.checkingBridgeUpdate || ui.loading || ui.updatingBridge ? "disabled" : ""}>${ui.checkingBridgeUpdate ? "检查中..." : "检查 Bridge 更新"}</button>
-            ${
-              bridgeUpd && bridgeUpd.update_available
-                ? `${
-                    bridgeUpd.can_auto_update
-                      ? `<button class="small-btn" id="btn-open-bridge-modal" ${ui.updatingBridge ? "disabled" : ""}>立即更新</button>`
-                      : ""
-                  }${
-                    bridgeUpd.release_url
-                      ? `<button class="small-btn ghost" id="btn-open-bridge-release">打开下载页</button>`
-                      : ""
-                  }`
+              coreUpd && coreUpd.update_available
+                ? coreUpd.can_auto_update
+                  ? `<button class="small-btn primary-sm" id="btn-run-update" ${ui.loading ? "disabled" : ""}>更新</button>`
+                  : `<button class="small-btn ghost" id="btn-open-core-release">下载</button>`
                 : ""
             }
+            <button class="small-btn" id="btn-check-core-update" ${ui.checkingCoreUpdate || ui.loading ? "disabled" : ""}>${ui.checkingCoreUpdate ? "..." : "检查"}</button>
+          </div>
+        </div>
+        <div class="upd-row">
+          <div class="upd-info">
+            <div class="upd-top">
+              <b>Bridge</b>
+              <span class="chip">v${esc(snap.bridge_version)}</span>
+            </div>
+            ${
+              ui.checkingBridgeUpdate || bridgeUpd
+                ? `<small class="upd-status ${bridgeUpd?.update_available ? "accent" : ""}">${esc(ui.checkingBridgeUpdate ? "正在检查..." : bridgeUpd!.message)}</small>`
+                : ""
+            }
+          </div>
+          <div class="upd-acts">
+            ${
+              bridgeUpd && bridgeUpd.update_available
+                ? bridgeUpd.can_auto_update
+                  ? `<button class="small-btn primary-sm" id="btn-open-bridge-modal" ${ui.updatingBridge ? "disabled" : ""}>更新</button>`
+                  : bridgeUpd.release_url
+                  ? `<button class="small-btn ghost" id="btn-open-bridge-release">下载</button>`
+                  : ""
+                : ""
+            }
+            <button class="small-btn" id="btn-check-bridge-update" ${ui.checkingBridgeUpdate || ui.loading || ui.updatingBridge ? "disabled" : ""}>${ui.checkingBridgeUpdate ? "..." : "检查"}</button>
           </div>
         </div>
       </section>

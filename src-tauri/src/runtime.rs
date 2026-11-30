@@ -1079,18 +1079,19 @@ pub fn download_and_prepare_bridge_update(
     let new_q = ps_quote(&new_exe_path.to_string_lossy());
     let bak_q = ps_quote(&current_exe.with_extension("exe.bak").to_string_lossy());
     let script_body = format!(
-        "$ErrorActionPreference = 'Stop'\r\n\
+        "\u{FEFF}$ErrorActionPreference = 'Stop'\r\n\
          $targetPid = {pid}\r\n\
          $target = {target_q}\r\n\
+         $workDir = Split-Path -Parent $target\r\n\
          $newFile = {new_q}\r\n\
          $bakFile = {bak_q}\r\n\
          for ($i = 0; $i -lt 100; $i++) {{\r\n\
            if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
            Start-Sleep -Milliseconds 200\r\n\
          }}\r\n\
-         Start-Sleep -Milliseconds 250\r\n\
+         Start-Sleep -Milliseconds 300\r\n\
          $replaced = $false\r\n\
-         for ($i = 0; $i -lt 20; $i++) {{\r\n\
+         for ($i = 0; $i -lt 25; $i++) {{\r\n\
            try {{\r\n\
              if (Test-Path -LiteralPath $bakFile) {{ Remove-Item -LiteralPath $bakFile -Force -ErrorAction SilentlyContinue }}\r\n\
              if (Test-Path -LiteralPath $target) {{ Move-Item -LiteralPath $target -Destination $bakFile -Force }}\r\n\
@@ -1106,7 +1107,7 @@ pub fn download_and_prepare_bridge_update(
            }}\r\n\
          }}\r\n\
          if ($replaced) {{\r\n\
-           Start-Process -FilePath $target\r\n\
+           Start-Process -FilePath $target -WorkingDirectory $workDir\r\n\
          }}\r\n\
          Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
     );
@@ -1114,7 +1115,6 @@ pub fn download_and_prepare_bridge_update(
     fs::write(&script_path, script_body)
         .map_err(|e| format!("写入更新脚本失败: {}", e))?;
 
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -1126,7 +1126,10 @@ pub fn download_and_prepare_bridge_update(
             "-File",
             &script_path.to_string_lossy(),
         ])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| {
             let _ = fs::remove_file(&script_path);
