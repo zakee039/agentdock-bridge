@@ -1,0 +1,62 @@
+name: Release Portable Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build portable agentdock-bridge.exe
+        run: npx tauri build --no-bundle
+
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $exe = "src-tauri/target/release/agentdock-bridge.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          "$hash  agentdock-bridge.exe" | Out-File -FilePath "$exe.sha256" -Encoding ascii -NoNewline
+          Write-Host "Built $exe"
+          Write-Host "SHA256: $hash"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: AgentDock Bridge ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            src-tauri/target/release/agentdock-bridge.exe
+            src-tauri/target/release/agentdock-bridge.exe.sha256
