@@ -36,6 +36,7 @@ interface FullSnapshot {
   runtime_root: string;
   version: string;
   bridge_version: string;
+  proxy_url: string;
   core_running: boolean;
   healthy: boolean;
   local_mcp_url: string;
@@ -81,6 +82,9 @@ interface UpdateCheckResult {
   update_available: boolean;
   can_auto_update: boolean;
   release_url: string;
+  download_url: string;
+  sha256_url: string;
+  release_notes: string;
   message: string;
 }
 
@@ -101,6 +105,8 @@ const ui = {
   coreUpdateResult: null as UpdateCheckResult | null,
   checkingBridgeUpdate: false,
   bridgeUpdateResult: null as UpdateCheckResult | null,
+  showBridgeUpdateModal: false,
+  updatingBridge: false,
   showOAuth: false,
   showBearer: false,
   showLogs: false,
@@ -108,6 +114,7 @@ const ui = {
   logs: [] as string[],
   dashboard: null as DashboardResponse | null,
   draftSettings: null as ControlPanelSettings | null,
+  draftProxyUrl: "",
   draftTunnelMode: "none",
   draftTunnelUrl: "",
   draftTunnelToken: "",
@@ -170,6 +177,7 @@ async function refreshDashboard(syncDraft = false) {
       if (!ui.draftSettings!.oauth_access_token_ttl) {
         ui.draftSettings!.oauth_access_token_ttl = "never";
       }
+      ui.draftProxyUrl = res.snapshot.proxy_url || "";
       ui.draftTunnelMode = res.snapshot.tunnel_mode || "none";
       ui.draftTunnelUrl =
         res.snapshot.saved_named_origin || res.snapshot.public_origin || "";
@@ -274,6 +282,24 @@ async function doSaveSettings(restartAfter = true) {
     await refreshDashboard(true);
   } catch (e) {
     showNotice(`保存失败: ${String(e)}`);
+  } finally {
+    ui.loading = false;
+    render();
+  }
+}
+
+async function doSaveProxy(overrideUrl?: string) {
+  if (ui.loading) return;
+  const targetUrl = overrideUrl !== undefined ? overrideUrl : ui.draftProxyUrl;
+  ui.loading = true;
+  render();
+  try {
+    const msg = await invoke<string>("save_proxy", { proxyUrl: targetUrl });
+    ui.draftProxyUrl = targetUrl.trim();
+    showNotice(msg);
+    await refreshDashboard(true);
+  } catch (e) {
+    showNotice(`代理设置失败: ${String(e)}`);
   } finally {
     ui.loading = false;
     render();
@@ -389,11 +415,32 @@ async function doCheckBridgeUpdates() {
   try {
     const res = await invoke<UpdateCheckResult>("check_bridge_updates");
     ui.bridgeUpdateResult = res;
+    if (res.update_available) {
+      ui.showBridgeUpdateModal = true;
+    }
     showNotice(res.message);
   } catch (e) {
     showNotice(`检查 Bridge 更新失败: ${String(e)}`);
   } finally {
     ui.checkingBridgeUpdate = false;
+    render();
+  }
+}
+
+async function doRunBridgeUpdate() {
+  const upd = ui.bridgeUpdateResult;
+  if (!upd || !upd.download_url || ui.updatingBridge) return;
+  ui.updatingBridge = true;
+  render();
+  try {
+    const msg = await invoke<string>("run_bridge_update", {
+      downloadUrl: upd.download_url,
+      sha256Url: upd.sha256_url || "",
+    });
+    showNotice(msg);
+  } catch (e) {
+    ui.updatingBridge = false;
+    showNotice(`更新失败: ${String(e)}`);
     render();
   }
 }
@@ -612,7 +659,7 @@ function renderHome(snap: FullSnapshot, wd: WatchdogStatus, pub: PublicCheckResu
 
 function renderAdvanced(snap: FullSnapshot, s: ControlPanelSettings): string {
   const tabs: { id: AdvTab; label: string }[] = [
-    { id: "network", label: "网络凭据" },
+    { id: "network", label: "网络" },
     { id: "browser", label: "浏览器" },
     { id: "acp", label: "ACP" },
     { id: "mcp", label: "MCP" },
@@ -627,6 +674,24 @@ function renderAdvanced(snap: FullSnapshot, s: ControlPanelSettings): string {
         : "••••••••••••••••••••••••"
       : "未读取到令牌";
     body = `
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">代理</span>
+          <span class="chip ${snap.proxy_url ? "" : "dim"}">${snap.proxy_url ? "已启用" : "直连"}</span>
+        </div>
+        <div class="field-group">
+          <label class="field-label">本地代理地址</label>
+          <input class="text-input" id="inp-proxy-url" value="${esc(ui.draftProxyUrl)}" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7890" />
+          <small class="field-hint">用于检查/下载更新、公网检测，并向 cftunnel / agentdock 子进程注入代理（自动排除本机地址）。留空则直连。</small>
+        </div>
+        <button class="save-btn" id="btn-save-proxy" ${ui.loading ? "disabled" : ""}>保存代理设置</button>
+        ${
+          snap.proxy_url
+            ? `<div class="btn-row"><button class="small-btn ghost" id="btn-clear-proxy" ${ui.loading ? "disabled" : ""}>清除代理（恢复直连）</button></div>`
+            : ""
+        }
+      </section>
+
       <section class="card">
         <div class="card-head"><span class="card-title">核心监听与鉴权</span></div>
         <div class="field-group">
@@ -890,10 +955,18 @@ function renderAdvanced(snap: FullSnapshot, s: ControlPanelSettings): string {
             }
           </span>
           <div class="btn-row" style="margin-top:8px;">
-            <button class="small-btn" id="btn-check-bridge-update" ${ui.checkingBridgeUpdate || ui.loading ? "disabled" : ""}>${ui.checkingBridgeUpdate ? "检查中..." : "检查 Bridge 更新"}</button>
+            <button class="small-btn" id="btn-check-bridge-update" ${ui.checkingBridgeUpdate || ui.loading || ui.updatingBridge ? "disabled" : ""}>${ui.checkingBridgeUpdate ? "检查中..." : "检查 Bridge 更新"}</button>
             ${
-              bridgeUpd && bridgeUpd.update_available && bridgeUpd.release_url
-                ? `<button class="small-btn ghost" id="btn-open-bridge-release">打开下载页</button>`
+              bridgeUpd && bridgeUpd.update_available
+                ? `${
+                    bridgeUpd.can_auto_update
+                      ? `<button class="small-btn" id="btn-open-bridge-modal" ${ui.updatingBridge ? "disabled" : ""}>立即更新</button>`
+                      : ""
+                  }${
+                    bridgeUpd.release_url
+                      ? `<button class="small-btn ghost" id="btn-open-bridge-release">打开下载页</button>`
+                      : ""
+                  }`
                 : ""
             }
           </div>
@@ -1021,6 +1094,51 @@ function renderModals(): string {
       </div>
     `;
   }
+  if (ui.showBridgeUpdateModal && ui.bridgeUpdateResult) {
+    const u = ui.bridgeUpdateResult;
+    html += `
+      <div class="modal-mask" id="modal-bridge-update-mask">
+        <div class="modal-box">
+          <div class="modal-head">
+            <b>发现 AgentDock Bridge 新版本</b>
+            <button class="small-btn ghost" id="btn-close-bridge-modal" ${ui.updatingBridge ? "disabled" : ""}>取消</button>
+          </div>
+          <div class="modal-body">
+            <div class="update-modal-ver">
+              <span class="chip dim">当前 v${esc(u.current_version)}</span>
+              <span class="arrow">→</span>
+              <span class="chip">最新 v${esc(u.latest_version)}</span>
+            </div>
+            <p class="update-modal-desc">
+              ${
+                u.can_auto_update
+                  ? "点击立即下载后，程序将自动下载新版绿色单文件并校验完整性，随后替换当前可执行文件并自动重启。"
+                  : "当前版本未附带直链安装包，请前往 GitHub Release 页面手动下载。"
+              }
+            </p>
+            ${
+              u.release_notes
+                ? `<pre class="release-notes">${esc(u.release_notes)}</pre>`
+                : ""
+            }
+            ${
+              u.can_auto_update
+                ? `<button class="save-btn" id="btn-confirm-bridge-update" ${ui.updatingBridge ? "disabled" : ""}>${ui.updatingBridge ? "正在下载并校验更新..." : "立即下载并覆盖重启"}</button>`
+                : ""
+            }
+            <div class="btn-row">
+              ${
+                u.release_url
+                  ? `<button class="small-btn ghost" id="btn-modal-bridge-release" ${ui.updatingBridge ? "disabled" : ""}>打开 Release 页</button>`
+                  : ""
+              }
+              <button class="small-btn ghost" id="btn-later-bridge-modal" ${ui.updatingBridge ? "disabled" : ""}>稍后再说</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   return html;
 }
 
@@ -1076,6 +1194,11 @@ function bindEvents() {
   });
 
   // Network tab
+  document.getElementById("inp-proxy-url")?.addEventListener("input", (e) => {
+    ui.draftProxyUrl = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btn-save-proxy")?.addEventListener("click", () => doSaveProxy());
+  document.getElementById("btn-clear-proxy")?.addEventListener("click", () => doSaveProxy(""));
   document.getElementById("inp-port")?.addEventListener("input", (e) => {
     if (ui.draftSettings) ui.draftSettings.port = Number((e.target as HTMLInputElement).value) || 8765;
   });
@@ -1183,6 +1306,10 @@ function bindEvents() {
     }
   });
   document.getElementById("btn-check-bridge-update")?.addEventListener("click", doCheckBridgeUpdates);
+  document.getElementById("btn-open-bridge-modal")?.addEventListener("click", () => {
+    ui.showBridgeUpdateModal = true;
+    render();
+  });
   document.getElementById("btn-open-bridge-release")?.addEventListener("click", () => {
     if (ui.bridgeUpdateResult?.release_url) {
       doOpenExternalUrl(ui.bridgeUpdateResult.release_url);
@@ -1220,6 +1347,30 @@ function bindEvents() {
       render();
     }
   });
+  document.getElementById("modal-bridge-update-mask")?.addEventListener("click", (e) => {
+    if ((e.target as HTMLElement).id === "modal-bridge-update-mask" && !ui.updatingBridge) {
+      ui.showBridgeUpdateModal = false;
+      render();
+    }
+  });
+  document.getElementById("btn-close-bridge-modal")?.addEventListener("click", () => {
+    if (!ui.updatingBridge) {
+      ui.showBridgeUpdateModal = false;
+      render();
+    }
+  });
+  document.getElementById("btn-later-bridge-modal")?.addEventListener("click", () => {
+    if (!ui.updatingBridge) {
+      ui.showBridgeUpdateModal = false;
+      render();
+    }
+  });
+  document.getElementById("btn-modal-bridge-release")?.addEventListener("click", () => {
+    if (ui.bridgeUpdateResult?.release_url) {
+      doOpenExternalUrl(ui.bridgeUpdateResult.release_url);
+    }
+  });
+  document.getElementById("btn-confirm-bridge-update")?.addEventListener("click", doRunBridgeUpdate);
   document.getElementById("btn-close-logs")?.addEventListener("click", () => {
     ui.showLogs = false;
     render();
@@ -1311,9 +1462,13 @@ async function bootstrap() {
 
   // Escape key closes open modal
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && (ui.showLogs || ui.showAddAcp)) {
+    if (
+      e.key === "Escape" &&
+      (ui.showLogs || ui.showAddAcp || (ui.showBridgeUpdateModal && !ui.updatingBridge))
+    ) {
       ui.showLogs = false;
       ui.showAddAcp = false;
+      if (!ui.updatingBridge) ui.showBridgeUpdateModal = false;
       render();
     }
   });

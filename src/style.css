@@ -590,6 +590,14 @@ input, select { user-select: text; }
   margin-bottom: 5px;
 }
 
+.field-hint {
+  display: block;
+  margin-top: 5px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
 .text-input, .select-input {
   width: 100%;
   height: 33px;
@@ -772,6 +780,39 @@ input, select { user-select: text; }
   font-size: 11.5px;
   resize: vertical;
   outline: none;
+}
+
+.update-modal-ver {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.update-modal-ver .arrow {
+  color: var(--text-muted);
+  font-weight: 700;
+}
+.update-modal-desc {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-sub);
+}
+.release-notes {
+  max-height: 140px;
+  overflow: auto;
+  margin: 0 0 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-card);
+  background: #f6faf9;
+  font-family: Consolas, "Microsoft YaHei UI", sans-serif;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-sub);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
 }
 
 .spin { animation: spin 0.9s linear infinite; }

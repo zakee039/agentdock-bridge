@@ -150,6 +150,12 @@ pub struct UpdateCheckResult {
     pub update_available: bool,
     pub can_auto_update: bool,
     pub release_url: String,
+    #[serde(default)]
+    pub download_url: String,
+    #[serde(default)]
+    pub sha256_url: String,
+    #[serde(default)]
+    pub release_notes: String,
     pub message: String,
 }
 
@@ -158,6 +164,7 @@ pub struct FullSnapshot {
     pub runtime_root: String,
     pub version: String,
     pub bridge_version: String,
+    pub proxy_url: String,
     pub core_running: bool,
     pub healthy: bool,
     pub local_mcp_url: String,
@@ -232,10 +239,63 @@ pub fn resolve_binary(root: &Path, manifest: &RuntimeManifest) -> PathBuf {
     PathBuf::from("agentdock.exe")
 }
 
+pub fn normalize_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{}", trimmed)
+    };
+    let lower = normalized.to_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://"))
+    {
+        return Err("代理协议仅支持 http://、https://、socks5://".into());
+    }
+    ureq::Proxy::new(&normalized).map_err(|e| format!("代理地址格式无效: {}", e))?;
+    Ok(normalized)
+}
+
+pub fn build_http_agent(
+    proxy_url: &str,
+    connect_secs: u64,
+    total_secs: u64,
+) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(connect_secs))
+        .timeout(Duration::from_secs(total_secs));
+    let trimmed = proxy_url.trim();
+    if !trimmed.is_empty() {
+        let proxy = ureq::Proxy::new(trimmed).map_err(|e| format!("代理配置无效: {}", e))?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build())
+}
+
 pub fn run_cli(binary: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(binary)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
+    run_cli_with_proxy(binary, args, "")
+}
+
+pub fn run_cli_with_proxy(binary: &Path, args: &[&str], proxy_url: &str) -> Result<String, String> {
+    let mut cmd = Command::new(binary);
+    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+    let proxy = proxy_url.trim();
+    if !proxy.is_empty() {
+        cmd.env("HTTP_PROXY", proxy)
+            .env("HTTPS_PROXY", proxy)
+            .env("ALL_PROXY", proxy)
+            .env("http_proxy", proxy)
+            .env("https_proxy", proxy)
+            .env("all_proxy", proxy)
+            .env("NO_PROXY", "127.0.0.1,localhost,::1")
+            .env("no_proxy", "127.0.0.1,localhost,::1");
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("无法执行 {}: {}", binary.display(), e))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -392,7 +452,7 @@ pub fn start_original_tray(root: &Path, manifest: &RuntimeManifest) {
     }
 }
 
-pub fn get_full_snapshot(root: &Path) -> FullSnapshot {
+pub fn get_full_snapshot(root: &Path, proxy_url: &str) -> FullSnapshot {
     let manifest = read_manifest(root);
     let settings = read_settings(root, &manifest);
     let binary = resolve_binary(root, &manifest);
@@ -456,6 +516,7 @@ pub fn get_full_snapshot(root: &Path) -> FullSnapshot {
         runtime_root: root.to_string_lossy().to_string(),
         version,
         bridge_version: env!("CARGO_PKG_VERSION").to_string(),
+        proxy_url: proxy_url.to_string(),
         core_running: svc.running,
         healthy: svc.healthy,
         local_mcp_url,
@@ -487,7 +548,7 @@ pub fn get_full_snapshot(root: &Path) -> FullSnapshot {
     }
 }
 
-pub fn check_public_endpoint(public_origin: &str) -> PublicCheckResult {
+pub fn check_public_endpoint(public_origin: &str, proxy_url: &str) -> PublicCheckResult {
     let base = public_origin.trim().trim_end_matches('/');
     if base.is_empty() {
         return PublicCheckResult {
@@ -499,9 +560,17 @@ pub fn check_public_endpoint(public_origin: &str) -> PublicCheckResult {
     }
     let clean = base.strip_suffix("/mcp").unwrap_or(base);
     let health_url = format!("{}/healthz", clean);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
-        .build();
+    let agent = match build_http_agent(proxy_url, 5, 8) {
+        Ok(a) => a,
+        Err(msg) => {
+            return PublicCheckResult {
+                ok: false,
+                status_code: None,
+                latency_ms: None,
+                message: msg,
+            };
+        }
+    };
     let start = Instant::now();
     match agent
         .get(&health_url)
@@ -655,13 +724,13 @@ fn parse_semver(v: &str) -> (u32, u32, u32) {
     )
 }
 
-pub fn check_for_updates(root: &Path) -> Result<UpdateCheckResult, String> {
+pub fn check_for_updates(root: &Path, proxy_url: &str) -> Result<UpdateCheckResult, String> {
     let manifest = read_manifest(root);
     let binary = resolve_binary(root, &manifest);
     let current = read_version(&binary);
 
     // 1. Try native `agentdock update --check` first (works on v0.9.2+ / v1.x)
-    if let Ok(out) = run_cli(&binary, &["update", "--check"]) {
+    if let Ok(out) = run_cli_with_proxy(&binary, &["update", "--check"], proxy_url) {
         if let Ok(v) = serde_json::from_str::<Value>(&out) {
             let latest = v["latest_version"]
                 .as_str()
@@ -687,6 +756,9 @@ pub fn check_for_updates(root: &Path) -> Result<UpdateCheckResult, String> {
                 update_available,
                 can_auto_update: update_available,
                 release_url,
+                download_url: String::new(),
+                sha256_url: String::new(),
+                release_notes: String::new(),
                 message: if !msg.is_empty() {
                     msg
                 } else if update_available {
@@ -699,9 +771,7 @@ pub fn check_for_updates(root: &Path) -> Result<UpdateCheckResult, String> {
     }
 
     // 2. Fallback to official AgentDock release manifest (supports v0.8.x when CLI update fails)
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .build();
+    let agent = build_http_agent(proxy_url, 6, 10)?;
     let resp = agent
         .get("https://download.nexusdock.co/latest.json")
         .set("User-Agent", "AgentDock-Bridge")
@@ -745,14 +815,17 @@ pub fn check_for_updates(root: &Path) -> Result<UpdateCheckResult, String> {
         update_available,
         can_auto_update: false,
         release_url,
+        download_url: String::new(),
+        sha256_url: String::new(),
+        release_notes: String::new(),
         message,
     })
 }
 
-pub fn run_core_update(root: &Path) -> Result<String, String> {
+pub fn run_core_update(root: &Path, proxy_url: &str) -> Result<String, String> {
     let manifest = read_manifest(root);
     let binary = resolve_binary(root, &manifest);
-    run_cli(&binary, &["update"])?;
+    run_cli_with_proxy(&binary, &["update"], proxy_url)?;
     Ok("核心更新已完成".into())
 }
 
@@ -761,7 +834,10 @@ const DEFAULT_BRIDGE_RELEASES_API: &str =
 const DEFAULT_BRIDGE_RELEASES_PAGE: &str =
     "https://github.com/zakee039/agentdock-bridge/releases";
 
-pub fn check_bridge_updates(update_url: Option<&str>) -> Result<UpdateCheckResult, String> {
+pub fn check_bridge_updates(
+    update_url: Option<&str>,
+    proxy_url: &str,
+) -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let url = update_url
         .map(str::trim)
@@ -775,9 +851,7 @@ pub fn check_bridge_updates(update_url: Option<&str>) -> Result<UpdateCheckResul
         })
         .unwrap_or_else(|| DEFAULT_BRIDGE_RELEASES_API.to_string());
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .build();
+    let agent = build_http_agent(proxy_url, 6, 12)?;
     let resp = match agent
         .get(&url)
         .set("User-Agent", "AgentDock-Bridge")
@@ -792,6 +866,9 @@ pub fn check_bridge_updates(update_url: Option<&str>) -> Result<UpdateCheckResul
                 update_available: false,
                 can_auto_update: false,
                 release_url: DEFAULT_BRIDGE_RELEASES_PAGE.into(),
+                download_url: String::new(),
+                sha256_url: String::new(),
+                release_notes: String::new(),
                 message: format!("仓库暂未发布 Release（当前 v{}）", current),
             });
         }
@@ -811,19 +888,60 @@ pub fn check_bridge_updates(update_url: Option<&str>) -> Result<UpdateCheckResul
         return Err("未能从发布源获取 Bridge 最新版本号".into());
     }
 
-    let release_url = body["html_url"]
-        .as_str()
-        .or_else(|| body["download_url"].as_str())
-        .or_else(|| {
-            body["assets"]
-                .as_array()
-                .and_then(|arr| arr.first())
+    let assets = body["assets"].as_array();
+    let download_url = assets
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| {
+                    a["name"]
+                        .as_str()
+                        .map(|n| n.eq_ignore_ascii_case("agentdock-bridge.exe"))
+                        .unwrap_or(false)
+                })
+                .or_else(|| {
+                    arr.iter().find(|a| {
+                        a["name"]
+                            .as_str()
+                            .map(|n| n.to_lowercase().ends_with(".exe") && !n.to_lowercase().contains("setup"))
+                            .unwrap_or(false)
+                    })
+                })
                 .and_then(|a| a["browser_download_url"].as_str())
         })
+        .or_else(|| body["download_url"].as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let sha256_url = assets
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| {
+                    a["name"]
+                        .as_str()
+                        .map(|n| n.to_lowercase().ends_with(".sha256"))
+                        .unwrap_or(false)
+                })
+                .and_then(|a| a["browser_download_url"].as_str())
+        })
+        .unwrap_or("")
+        .to_string();
+
+    let release_url = body["html_url"]
+        .as_str()
+        .or_else(|| if !download_url.is_empty() { Some(download_url.as_str()) } else { None })
         .unwrap_or(DEFAULT_BRIDGE_RELEASES_PAGE)
         .to_string();
 
+    let release_notes = body["body"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(600)
+        .collect::<String>();
+
     let update_available = parse_semver(&latest) > parse_semver(&current);
+    let can_auto_update = update_available && !download_url.is_empty();
     let message = if update_available {
         format!("发现 Bridge 新版本 v{}（当前 v{}）", latest, current)
     } else {
@@ -834,10 +952,189 @@ pub fn check_bridge_updates(update_url: Option<&str>) -> Result<UpdateCheckResul
         current_version: current,
         latest_version: latest,
         update_available,
-        can_auto_update: false,
+        can_auto_update,
         release_url,
+        download_url,
+        sha256_url,
+        release_notes,
         message,
     })
+}
+
+fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    let script = format!(
+        "(Get-FileHash -LiteralPath {} -Algorithm SHA256).Hash",
+        ps_quote(&path.to_string_lossy())
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法计算 SHA256: {}", e))?;
+    if !out.status.success() {
+        return Err("计算下载文件 SHA256 失败".into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_uppercase())
+}
+
+pub fn download_and_prepare_bridge_update(
+    download_url: &str,
+    sha256_url: &str,
+    proxy_url: &str,
+) -> Result<String, String> {
+    let dl = download_url.trim();
+    if !dl.starts_with("https://") {
+        return Err("更新下载地址必须为 HTTPS 链接".into());
+    }
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {}", e))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "无法定位当前程序目录".to_string())?;
+
+    // Check write permission before downloading
+    let probe_path = exe_dir.join(format!(".bridge-write-test-{}.tmp", std::process::id()));
+    fs::write(&probe_path, b"ok")
+        .map_err(|e| format!("当前目录无写入权限，无法原地覆盖更新: {}", e))?;
+    let _ = fs::remove_file(&probe_path);
+
+    let new_exe_path = current_exe.with_extension("exe.new");
+    let _ = fs::remove_file(&new_exe_path);
+
+    let agent = build_http_agent(proxy_url, 15, 180)?;
+    let resp = agent
+        .get(dl)
+        .set("User-Agent", "AgentDock-Bridge")
+        .call()
+        .map_err(|e| format!("下载更新失败: {}", e))?;
+
+    let mut reader = resp.into_reader();
+    let mut file = fs::File::create(&new_exe_path)
+        .map_err(|e| format!("创建临时更新文件失败: {}", e))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    let mut magic = [0u8; 2];
+    let mut magic_len = 0usize;
+
+    loop {
+        let n = std::io::Read::read(&mut reader, &mut buf).map_err(|e| {
+            let _ = fs::remove_file(&new_exe_path);
+            format!("读取更新数据流失败: {}", e)
+        })?;
+        if n == 0 {
+            break;
+        }
+        if magic_len < 2 {
+            let take = (2 - magic_len).min(n);
+            magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+            magic_len += take;
+        }
+        total += n as u64;
+        if total > 120 * 1024 * 1024 {
+            drop(file);
+            let _ = fs::remove_file(&new_exe_path);
+            return Err("下载文件超过大小限制，已中止更新".into());
+        }
+        std::io::Write::write_all(&mut file, &buf[..n]).map_err(|e| {
+            let _ = fs::remove_file(&new_exe_path);
+            format!("写入更新文件失败: {}", e)
+        })?;
+    }
+    drop(file);
+
+    if total < 1024 * 1024 || &magic != b"MZ" {
+        let _ = fs::remove_file(&new_exe_path);
+        return Err("下载的文件不是有效的 Windows 可执行程序（请检查代理或网络）".into());
+    }
+
+    // Optional SHA256 verification when release provides .sha256 asset
+    let sha_u = sha256_url.trim();
+    if sha_u.starts_with("https://") {
+        let sha_agent = build_http_agent(proxy_url, 10, 20)?;
+        if let Ok(r) = sha_agent
+            .get(sha_u)
+            .set("User-Agent", "AgentDock-Bridge")
+            .call()
+        {
+            if let Ok(txt) = r.into_string() {
+                if let Some(expected) = txt
+                    .split_whitespace()
+                    .find(|tok| tok.len() == 64 && tok.chars().all(|c| c.is_ascii_hexdigit()))
+                {
+                    let actual = compute_file_sha256(&new_exe_path)?;
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        let _ = fs::remove_file(&new_exe_path);
+                        return Err("下载文件 SHA256 校验不匹配，已中止更新".into());
+                    }
+                }
+            }
+        }
+    }
+
+    // Write detached updater script that waits for exit, replaces exe, and relaunches
+    let pid = std::process::id();
+    let script_path = std::env::temp_dir().join(format!("agentdock-bridge-selfupdate-{}.ps1", pid));
+    let target_q = ps_quote(&current_exe.to_string_lossy());
+    let new_q = ps_quote(&new_exe_path.to_string_lossy());
+    let bak_q = ps_quote(&current_exe.with_extension("exe.bak").to_string_lossy());
+    let script_body = format!(
+        "$ErrorActionPreference = 'Stop'\r\n\
+         $targetPid = {pid}\r\n\
+         $target = {target_q}\r\n\
+         $newFile = {new_q}\r\n\
+         $bakFile = {bak_q}\r\n\
+         for ($i = 0; $i -lt 100; $i++) {{\r\n\
+           if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
+           Start-Sleep -Milliseconds 200\r\n\
+         }}\r\n\
+         Start-Sleep -Milliseconds 250\r\n\
+         $replaced = $false\r\n\
+         for ($i = 0; $i -lt 20; $i++) {{\r\n\
+           try {{\r\n\
+             if (Test-Path -LiteralPath $bakFile) {{ Remove-Item -LiteralPath $bakFile -Force -ErrorAction SilentlyContinue }}\r\n\
+             if (Test-Path -LiteralPath $target) {{ Move-Item -LiteralPath $target -Destination $bakFile -Force }}\r\n\
+             Move-Item -LiteralPath $newFile -Destination $target -Force\r\n\
+             Remove-Item -LiteralPath $bakFile -Force -ErrorAction SilentlyContinue\r\n\
+             $replaced = $true\r\n\
+             break\r\n\
+           }} catch {{\r\n\
+             if ((Test-Path -LiteralPath $bakFile) -and (-not (Test-Path -LiteralPath $target))) {{\r\n\
+               Move-Item -LiteralPath $bakFile -Destination $target -Force -ErrorAction SilentlyContinue\r\n\
+             }}\r\n\
+             Start-Sleep -Milliseconds 250\r\n\
+           }}\r\n\
+         }}\r\n\
+         if ($replaced) {{\r\n\
+           Start-Process -FilePath $target\r\n\
+         }}\r\n\
+         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
+    );
+
+    fs::write(&script_path, script_body)
+        .map_err(|e| format!("写入更新脚本失败: {}", e))?;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| {
+            let _ = fs::remove_file(&script_path);
+            let _ = fs::remove_file(&new_exe_path);
+            format!("启动自更新脚本失败: {}", e)
+        })?;
+
+    Ok("下载并校验完成，正在替换程序并自动重启...".into())
 }
 
 pub fn open_external_url(url: &str) -> Result<(), String> {
@@ -1116,6 +1413,7 @@ pub fn configure_tunnel(
     mode: &str,
     server_url: &str,
     token: &str,
+    proxy_url: &str,
 ) -> Result<(), String> {
     let manifest = read_manifest(root);
     let binary = resolve_binary(root, &manifest);
@@ -1144,11 +1442,30 @@ pub fn configure_tunnel(
     }
 
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let res = run_cli(&binary, &arg_refs);
+    let res = run_cli_with_proxy(&binary, &arg_refs, proxy_url);
     if let Some(p) = temp_secret {
         let _ = fs::remove_file(p);
     }
     res.map(|_| ())
+}
+
+pub fn restart_tunnel_if_active(root: &Path, proxy_url: &str) -> Result<bool, String> {
+    let manifest = read_manifest(root);
+    let binary = resolve_binary(root, &manifest);
+    let status = read_tunnel_status(root, &binary);
+    if status.mode == "none" || (!status.running && status.mode.is_empty()) {
+        return Ok(false);
+    }
+    if status.running {
+        let root_str = root.to_string_lossy().to_string();
+        run_cli_with_proxy(
+            &binary,
+            &["tunnel", "restart", "--runtime-root", &root_str],
+            proxy_url,
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub fn open_directory(path: &Path) -> Result<(), String> {
