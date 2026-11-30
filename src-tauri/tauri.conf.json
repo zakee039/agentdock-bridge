@@ -1,0 +1,45 @@
+{
+    "build":  {
+                  "frontendDist":  "../dist",
+                  "beforeBuildCommand":  "npm run web:build",
+                  "devUrl":  "http://127.0.0.1:1422",
+                  "beforeDevCommand":  "npm run vite"
+              },
+    "version":  "0.1.0",
+    "bundle":  {
+                   "windows":  {
+                                   "nsis":  {
+                                                "displayLanguageSelector":  false
+                                            }
+                               },
+                   "active":  true,
+                   "icon":  [
+                                "icons/icon.png",
+                                "icons/icon.ico"
+                            ],
+                   "targets":  [
+                                   "nsis"
+                               ]
+               },
+    "app":  {
+                "windows":  [
+                                {
+                                    "width":  412,
+                                    "height":  620,
+                                    "minWidth":  412,
+                                    "label":  "main",
+                                    "minHeight":  620,
+                                    "maximizable":  false,
+                                    "title":  "AgentDock Bridge",
+                                    "resizable":  false,
+                                    "center":  true
+                                }
+                            ],
+                "security":  {
+                                 "csp":  null
+                             }
+            },
+    "identifier":  "fun.zakee.agentdock.bridge",
+    "productName":  "AgentDock Bridge",
+    "$schema":  "https://schema.tauri.app/config/2"
+}
