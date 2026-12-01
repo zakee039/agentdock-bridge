@@ -1,6 +1,6 @@
 [package]
 name = "agentdock-bridge"
-version = "0.1.2"
+version = "0.1.3"
 description = "Lightweight AgentDock Bridge with auto-restart watchdog"
 authors = ["AgentDock Bridge"]
 edition = "2021"

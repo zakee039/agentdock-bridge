@@ -427,6 +427,56 @@ async function doCheckBridgeUpdates() {
   }
 }
 
+async function doCheckAllUpdates() {
+  if (ui.checkingCoreUpdate || ui.checkingBridgeUpdate || ui.updatingBridge) return;
+  ui.checkingCoreUpdate = true;
+  ui.checkingBridgeUpdate = true;
+  render();
+  try {
+    const [bridgeRes, coreRes] = await Promise.allSettled([
+      invoke<UpdateCheckResult>("check_bridge_updates"),
+      invoke<UpdateCheckResult>("check_updates"),
+    ]);
+
+    let bridgeUpd: UpdateCheckResult | null = null;
+    let coreUpd: UpdateCheckResult | null = null;
+    const errs: string[] = [];
+
+    if (bridgeRes.status === "fulfilled") {
+      bridgeUpd = bridgeRes.value;
+      ui.bridgeUpdateResult = bridgeUpd;
+      if (bridgeUpd.update_available) {
+        ui.showBridgeUpdateModal = true;
+      }
+    } else {
+      errs.push("Bridge 检查失败");
+    }
+
+    if (coreRes.status === "fulfilled") {
+      coreUpd = coreRes.value;
+      ui.coreUpdateResult = coreUpd;
+    } else {
+      errs.push("核心检查失败");
+    }
+
+    if (bridgeUpd?.update_available && coreUpd?.update_available) {
+      showNotice(`发现新版本：Bridge v${bridgeUpd.latest_version} / Core v${coreUpd.latest_version}`);
+    } else if (bridgeUpd?.update_available) {
+      showNotice(`发现 Bridge 新版本 v${bridgeUpd.latest_version}`);
+    } else if (coreUpd?.update_available) {
+      showNotice(`发现 AgentDock 新版本 v${coreUpd.latest_version}`);
+    } else if (errs.length > 0) {
+      showNotice(errs.join("，"));
+    } else {
+      showNotice("Bridge 与 AgentDock 均已是最新版本");
+    }
+  } finally {
+    ui.checkingCoreUpdate = false;
+    ui.checkingBridgeUpdate = false;
+    render();
+  }
+}
+
 async function doRunBridgeUpdate() {
   const upd = ui.bridgeUpdateResult;
   if (!upd || !upd.download_url || ui.updatingBridge) return;
@@ -646,8 +696,8 @@ function renderHome(snap: FullSnapshot, wd: WatchdogStatus, pub: PublicCheckResu
           <span class="ver-line bridge">bridge:v${esc(snap.bridge_version)}</span>
           <span class="ver-line core">agentdock:v${esc(snap.version)}</span>
         </button>
-        <button class="icon-btn" id="btn-refresh" title="刷新状态">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <button class="icon-btn" id="btn-check-all-updates" title="检查 Bridge 与 AgentDock 更新" ${ui.checkingCoreUpdate || ui.checkingBridgeUpdate || ui.updatingBridge ? "disabled" : ""}>
+          <svg class="${ui.checkingCoreUpdate || ui.checkingBridgeUpdate ? "spin" : ""}" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
             <polyline points="21 3 21 9 15 9"></polyline>
           </svg>
@@ -1031,6 +1081,12 @@ function renderAdvanced(snap: FullSnapshot, s: ControlPanelSettings): string {
             <span class="ver-line bridge">bridge:v${esc(snap.bridge_version)}</span>
             <span class="ver-line core">agentdock:v${esc(snap.version)}</span>
           </div>
+          <button class="icon-btn" id="btn-check-all-updates" title="检查 Bridge 与 AgentDock 更新" ${ui.checkingCoreUpdate || ui.checkingBridgeUpdate || ui.updatingBridge ? "disabled" : ""}>
+            <svg class="${ui.checkingCoreUpdate || ui.checkingBridgeUpdate ? "spin" : ""}" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+              <polyline points="21 3 21 9 15 9"></polyline>
+            </svg>
+          </button>
         </div>
       </footer>
     </div>
@@ -1165,10 +1221,7 @@ function bindEvents() {
     ui.advTab = "other";
     render();
   });
-  document.getElementById("btn-refresh")?.addEventListener("click", async () => {
-    await refreshDashboard(false);
-    showNotice("状态已刷新");
-  });
+  document.getElementById("btn-check-all-updates")?.addEventListener("click", doCheckAllUpdates);
   document.getElementById("btn-open-logs")?.addEventListener("click", openLogsModal);
 
   // Advanced navigation
