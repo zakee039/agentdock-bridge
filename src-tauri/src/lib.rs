@@ -220,14 +220,7 @@ async fn service_action(action: String, state: State<'_, AppState>) -> Result<St
             let g = inner.lock().map_err(|_| "状态锁异常")?;
             (g.runtime_root.clone(), g.prefs.proxy_url.clone())
         };
-        let manifest = runtime::read_manifest(&root);
-        let binary = runtime::resolve_binary(&root, &manifest);
-        let root_str = root.to_string_lossy().to_string();
-        runtime::run_cli_with_proxy(
-            &binary,
-            &["service", &action, "--runtime-root", &root_str],
-            &proxy_url,
-        )?;
+        runtime::run_full_service_action(&root, &action, &proxy_url)?;
 
         {
             let mut g = inner.lock().map_err(|_| "状态锁异常")?;
@@ -783,10 +776,10 @@ fn spawn_watchdog_thread(app: AppHandle, inner: Arc<Mutex<SharedState>>) {
             }
         };
 
-        let check_once = || -> (bool, String) {
+        let check_once = || -> (bool, bool, String) {
             let snap = runtime::get_full_snapshot(&root, &proxy_url);
             if !snap.core_running || !snap.healthy {
-                return (false, "本地核心未运行或健康检查失败".into());
+                return (false, false, "本地核心未运行或健康检查失败".into());
             }
             if !snap.public_origin.is_empty() && snap.tunnel_mode != "none" {
                 let pub_res = runtime::check_public_endpoint(&snap.public_origin, &proxy_url);
@@ -794,13 +787,13 @@ fn spawn_watchdog_thread(app: AppHandle, inner: Arc<Mutex<SharedState>>) {
                     g.last_public_check = Some(pub_res.clone());
                 }
                 if !pub_res.ok {
-                    return (false, format!("公网探测失败: {}", pub_res.message));
+                    return (false, true, format!("公网探测失败: {}", pub_res.message));
                 }
             }
-            (true, "正常".into())
+            (true, true, "正常".into())
         };
 
-        let (ok1, reason1) = check_once();
+        let (ok1, _core_ok1, reason1) = check_once();
         let now_str = Local::now().format("%H:%M:%S").to_string();
 
         if ok1 {
@@ -827,15 +820,20 @@ fn spawn_watchdog_thread(app: AppHandle, inner: Arc<Mutex<SharedState>>) {
 
         thread::sleep(Duration::from_secs(10));
 
-        let still_active = inner
+        let (still_active, prev_consecutive) = inner
             .lock()
-            .map(|g| !g.manual_stopped && g.prefs.watchdog_interval_min > 0)
-            .unwrap_or(false);
+            .map(|g| {
+                (
+                    !g.manual_stopped && g.prefs.watchdog_interval_min > 0,
+                    g.consecutive_restarts,
+                )
+            })
+            .unwrap_or((false, 0));
         if !still_active {
             continue;
         }
 
-        let (ok2, reason2) = check_once();
+        let (ok2, core_ok2, reason2) = check_once();
         let now_str2 = Local::now().format("%H:%M:%S").to_string();
         if ok2 {
             push_log(&inner, "INFO", "看门狗二次复检已恢复正常，取消重启");
@@ -851,14 +849,14 @@ fn spawn_watchdog_thread(app: AppHandle, inner: Arc<Mutex<SharedState>>) {
             continue;
         }
 
-        let manifest = runtime::read_manifest(&root);
-        let binary = runtime::resolve_binary(&root, &manifest);
-        let root_str = root.to_string_lossy().to_string();
-        let restart_res = runtime::run_cli_with_proxy(
-            &binary,
-            &["service", "restart", "--runtime-root", &root_str],
-            &proxy_url,
-        );
+        // 分级自愈：本地核心健康且仅公网异常时，首次优先重启/重建隧道避免误断本地会话；
+        // 若隧道重启后仍连续异常，或本地核心本身不健康，则执行 Core + Tunnel 完整重启。
+        let restart_res: Result<String, String> = if core_ok2 && prev_consecutive == 0 {
+            runtime::run_tunnel_recovery(&root, &proxy_url)
+        } else {
+            runtime::run_full_service_action(&root, "restart", &proxy_url)
+                .map(|_| "已完整重启核心与隧道".to_string())
+        };
 
         if let Ok(mut g) = inner.lock() {
             g.last_check_time = now_str2;
@@ -881,12 +879,12 @@ fn spawn_watchdog_thread(app: AppHandle, inner: Arc<Mutex<SharedState>>) {
         }
 
         match restart_res {
-            Ok(_) => push_log(
+            Ok(action_desc) => push_log(
                 &inner,
                 "WARN",
-                &format!("连续 2 次检测失败（{}），已自动重启服务并进入 60s 冷却", reason2),
+                &format!("连续 2 次检测失败（{}），{}并进入 60s 冷却", reason2, action_desc),
             ),
-            Err(e) => push_log(&inner, "ERROR", &format!("自动重启执行失败: {}", e)),
+            Err(e) => push_log(&inner, "ERROR", &format!("自动自愈执行失败: {}", e)),
         }
         let _ = app.emit("watchdog-updated", ());
     });
@@ -983,15 +981,10 @@ pub fn run() {
                                 let root = g.runtime_root.clone();
                                 let proxy_url = g.prefs.proxy_url.clone();
                                 drop(g);
-                                let manifest = runtime::read_manifest(&root);
-                                let binary = runtime::resolve_binary(&root, &manifest);
-                                let root_str = root.to_string_lossy().to_string();
-                                let _ = runtime::run_cli_with_proxy(
-                                    &binary,
-                                    &["service", "restart", "--runtime-root", &root_str],
-                                    &proxy_url,
-                                );
-                                push_log(&inner_clone, "INFO", "已从托盘菜单重启核心服务");
+                                match runtime::run_full_service_action(&root, "restart", &proxy_url) {
+                                    Ok(_) => push_log(&inner_clone, "INFO", "已从托盘菜单完整重启核心与隧道"),
+                                    Err(e) => push_log(&inner_clone, "ERROR", &format!("托盘重启失败: {}", e)),
+                                }
                                 let _ = app_clone.emit("watchdog-updated", ());
                             }
                         });

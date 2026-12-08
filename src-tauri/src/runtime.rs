@@ -1452,6 +1452,122 @@ pub fn configure_tunnel(
     res.map(|_| ())
 }
 
+pub fn resolve_tunnel_mode(root: &Path, manifest: &RuntimeManifest) -> String {
+    let from_file = read_text_trimmed(&root.join("cloudflared-mode.txt")).to_lowercase();
+    if !from_file.is_empty() {
+        return from_file;
+    }
+    let from_manifest = manifest.tunnel_mode.trim().to_lowercase();
+    if !from_manifest.is_empty() {
+        return from_manifest;
+    }
+    "none".into()
+}
+
+pub fn run_full_service_action(root: &Path, action: &str, proxy_url: &str) -> Result<(), String> {
+    let manifest = read_manifest(root);
+    let binary = resolve_binary(root, &manifest);
+    let root_str = root.to_string_lossy().to_string();
+    let mode = resolve_tunnel_mode(root, &manifest);
+    let has_tunnel = matches!(mode.as_str(), "quick" | "named");
+
+    match action {
+        "start" => {
+            run_cli_with_proxy(
+                &binary,
+                &["service", "start", "--runtime-root", &root_str],
+                proxy_url,
+            )?;
+            if has_tunnel {
+                run_cli_with_proxy(
+                    &binary,
+                    &["tunnel", "start", "--runtime-root", &root_str],
+                    proxy_url,
+                )?;
+            }
+            Ok(())
+        }
+        "stop" => {
+            if has_tunnel {
+                let _ = run_cli_with_proxy(
+                    &binary,
+                    &["tunnel", "stop", "--runtime-root", &root_str],
+                    proxy_url,
+                );
+            }
+            run_cli_with_proxy(
+                &binary,
+                &["service", "stop", "--runtime-root", &root_str],
+                proxy_url,
+            )?;
+            Ok(())
+        }
+        "restart" => {
+            if mode == "quick" {
+                run_cli_with_proxy(
+                    &binary,
+                    &["tunnel", "regenerate", "--runtime-root", &root_str],
+                    proxy_url,
+                )?;
+            } else if mode == "named" {
+                let _ = run_cli_with_proxy(
+                    &binary,
+                    &["tunnel", "stop", "--runtime-root", &root_str],
+                    proxy_url,
+                );
+                run_cli_with_proxy(
+                    &binary,
+                    &["service", "restart", "--runtime-root", &root_str],
+                    proxy_url,
+                )?;
+                run_cli_with_proxy(
+                    &binary,
+                    &["tunnel", "start", "--runtime-root", &root_str],
+                    proxy_url,
+                )?;
+            } else {
+                run_cli_with_proxy(
+                    &binary,
+                    &["service", "restart", "--runtime-root", &root_str],
+                    proxy_url,
+                )?;
+            }
+            Ok(())
+        }
+        _ => Err("不支持的服务动作".into()),
+    }
+}
+
+pub fn run_tunnel_recovery(root: &Path, proxy_url: &str) -> Result<String, String> {
+    let manifest = read_manifest(root);
+    let binary = resolve_binary(root, &manifest);
+    let root_str = root.to_string_lossy().to_string();
+    let mode = resolve_tunnel_mode(root, &manifest);
+
+    match mode.as_str() {
+        "quick" => {
+            run_cli_with_proxy(
+                &binary,
+                &["tunnel", "regenerate", "--runtime-root", &root_str],
+                proxy_url,
+            )?;
+            Ok("已重建 Quick 隧道".into())
+        }
+        "named" => {
+            run_cli_with_proxy(
+                &binary,
+                &["tunnel", "restart", "--runtime-root", &root_str],
+                proxy_url,
+            )?;
+            Ok("已重启 Cloudflare 隧道".into())
+        }
+        _ => {
+            run_full_service_action(root, "restart", proxy_url)?;
+            Ok("已重启核心服务".into())
+        }
+    }
+}
+
 pub fn restart_tunnel_if_active(root: &Path, proxy_url: &str) -> Result<bool, String> {
     let manifest = read_manifest(root);
     let binary = resolve_binary(root, &manifest);
